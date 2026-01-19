@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>3D Craft Final</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background: #87CEEB; touch-action: none; font-family: sans-serif; }
+        #crosshair {
+            position: fixed; top: 40%; left: 50%; width: 15px; height: 15px;
+            border: 2px solid white; border-radius: 50%; transform: translate(-50%, -50%);
+            pointer-events: none; z-index: 10;
+        }
+        /* ジョイスティック（本家風） */
+        #joy-base {
+            position: fixed; bottom: 50px; left: 50px; width: 120px; height: 120px;
+            background: rgba(255,255,255,0.1); border: 2px solid rgba(255,255,255,0.3);
+            border-radius: 50%; z-index: 30;
+        }
+        #joy-stick {
+            position: absolute; top: 35px; left: 35px; width: 50px; height: 50px;
+            background: rgba(255,255,255,0.5); border-radius: 50%;
+        }
+        #jump-btn {
+            position: fixed; bottom: 80px; right: 40px; width: 70px; height: 70px;
+            background: rgba(255,255,255,0.4); border: 2px solid white;
+            border-radius: 50%; color: white; font-weight: bold; z-index: 30;
+        }
+        .inv {
+            position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+            display: flex; gap: 5px; z-index: 30; background: rgba(0,0,0,0.5); padding: 5px; border-radius: 5px;
+        }
+        .slot { width: 40px; height: 40px; border: 2px solid #444; }
+        .selected { border-color: yellow; }
+        canvas.preview { width: 100%; height: 100%; image-rendering: pixelated; }
+    </style>
+</head>
+<body>
+    <div id="crosshair"></div>
+    <div id="joy-base"><div id="joy-stick"></div></div>
+    <button id="jump-btn">JUMP</button>
+    <div class="inv" id="inventory"></div>
+
+<script>
+let scene, camera, renderer, raycaster;
+let blocks = [];
+let yaw = 0, pitch = 0;
+let moveX = 0, moveZ = 0;
+let py = 10, vy = 0, isGrounded = false;
+let selectedIdx = 0;
+
+// マルチタッチ管理
+let moveTouchId = null;
+let lookTouchId = null;
+let lastLookPos = { x: 0, y: 0 };
+let touchStartTime = 0;
+let isHolding = false;
+let destroyTimer = null;
+
+const blockTypes = [
+    { name: '草', base: '#55a02e', noise: '#468325' },
+    { name: '土', base: '#8B4513', noise: '#5D2E0A' },
+    { name: '石', base: '#808080', noise: '#606060' },
+    { name: '木', base: '#654321', noise: '#3E2712' }
+];
+
+function createTex(b, n) {
+    const c = document.createElement('canvas'); c.width=16; c.height=16;
+    const ctx = c.getContext('2d'); ctx.fillStyle=b; ctx.fillRect(0,0,16,16);
+    for(let i=0; i<64; i++){ ctx.fillStyle=n; ctx.fillRect(Math.random()*16, Math.random()*16, 1, 1); }
+    const t = new THREE.CanvasTexture(c); t.magFilter = t.minFilter = THREE.NearestFilter;
+    return { t, c };
+}
+
+const mats = blockTypes.map(t => {
+    const res = createTex(t.base, t.noise);
+    t.canvas = res.c;
+    return new THREE.MeshLambertMaterial({ map: res.t });
+});
+
+function init() {
+    scene = new THREE.Scene(); scene.background = new THREE.Color(0x87CEEB);
+    camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+    camera.rotation.order = 'YXZ';
+    renderer = new THREE.WebGLRenderer(); renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+    raycaster = new THREE.Raycaster();
+    
+    scene.add(new THREE.AmbientLight(0x909090));
+    const d = new THREE.DirectionalLight(0xffffff, 0.8); d.position.set(5,10,5); scene.add(d);
+
+    // インベントリUI
+    const inv = document.getElementById('inventory');
+    blockTypes.forEach((t, i) => {
+        const s = document.createElement('div'); s.className = `slot ${i===0?'selected':''}`;
+        s.id = `s${i}`; s.onclick = () => {
+            selectedIdx = i;
+            document.querySelectorAll('.slot').forEach((el, idx)=>el.classList.toggle('selected', idx===i));
+        };
+        const p = t.canvas; p.className = 'preview'; s.appendChild(p); inv.appendChild(s);
+    });
+
+    // 地形生成
+    const geo = new THREE.BoxGeometry(1,1,1);
+    for(let x=-15; x<15; x++) {
+        for(let z=-15; z<15; z++) {
+            const h = Math.floor(Math.sin(x*0.2)*1.5 + Math.cos(z*0.2)*1.5) + 3;
+            for(let y=0; y<=h; y++) {
+                const b = new THREE.Mesh(geo, y===h?mats[0]:(y>h-2?mats[1]:mats[2]));
+                b.position.set(x, y, z); scene.add(b); blocks.push(b);
+            }
+        }
+    }
+
+    setupControls();
+    animate();
+}
+
+function setupControls() {
+    const joyBase = document.getElementById('joy-base');
+    const joyStick = document.getElementById('joy-stick');
+
+    window.addEventListener('touchstart', e => {
+        for(let i=0; i<e.changedTouches.length; i++) {
+            const t = e.changedTouches[i];
+            // 左側：ジョイスティック
+            if(t.clientX < window.innerWidth/2 && moveTouchId === null) {
+                moveTouchId = t.identifier;
+                updateJoy(t);
+            } else {
+                // 右側：視点・操作
+                lookTouchId = t.identifier;
+                lastLookPos = { x: t.clientX, y: t.clientY };
+                touchStartTime = Date.now();
+                isHolding = true;
+                destroyTimer = setTimeout(() => { if(isHolding) removeBlock(); isHolding=false; }, 600);
+            }
+        }
+    }, {passive: false});
+
+    window.addEventListener('touchmove', e => {
+        for(let i=0; i<e.changedTouches.length; i++) {
+            const t = e.changedTouches[i];
+            if(t.identifier === moveTouchId) {
+                updateJoy(t);
+            } else if(t.identifier === lookTouchId) {
+                const dx = t.clientX - lastLookPos.x;
+                const dy = t.clientY - lastLookPos.y;
+                yaw -= dx * 0.005;
+                pitch = Math.max(-1.5, Math.min(1.5, pitch - dy * 0.005));
+                camera.rotation.set(pitch, yaw, 0);
+                lastLookPos = { x: t.clientX, y: t.clientY };
+                if(Math.abs(dx)>2 || Math.abs(dy)>2) { clearTimeout(destroyTimer); isHolding = false; }
+            }
+        }
+    }, {passive: false});
+
+    window.addEventListener('touchend', e => {
+        for(let i=0; i<e.changedTouches.length; i++) {
+            const t = e.changedTouches[i];
+            if(t.identifier === moveTouchId) {
+                moveTouchId = null; moveX = 0; moveZ = 0;
+                joyStick.style.transform = `translate(0,0)`;
+            } else if(t.identifier === lookTouchId) {
+                if(isHolding && Date.now()-touchStartTime < 250) addBlock();
+                lookTouchId = null; isHolding = false; clearTimeout(destroyTimer);
+            }
+        }
+    });
+
+    function updateJoy(t) {
+        const rect = joyBase.getBoundingClientRect();
+        const rx = t.clientX - (rect.left + 60);
+        const ry = t.clientY - (rect.top + 60);
+        const dist = Math.min(50, Math.sqrt(rx*rx+ry*ry));
+        const angle = Math.atan2(ry, rx);
+        moveX = Math.cos(angle) * (dist/50);
+        moveZ = Math.sin(angle) * (dist/50);
+        joyStick.style.transform = `translate(${Math.cos(angle)*dist}px, ${Math.sin(angle)*dist}px)`;
+    }
+
+    document.getElementById('jump-btn').addEventListener('touchstart', e => { e.stopPropagation(); jump(); });
+}
+
+function jump() { if(isGrounded) vy = 0.2; }
+
+function addBlock() {
+    raycaster.setFromCamera(new THREE.Vector2(0,0.2), camera);
+    const inter = raycaster.intersectObjects(blocks);
+    if(inter.length > 0 && inter[0].distance < 5) {
+        const p = inter[0].object.position.clone().add(inter[0].face.normal);
+        // プレイヤーとの重なり判定
+        if(Math.abs(p.x-camera.position.x)<0.7 && Math.abs(p.z-camera.position.z)<0.7 && Math.abs(p.y-py)<1.5) return;
+        const b = new THREE.Mesh(new THREE.BoxGeometry(1,1,1), mats[selectedIdx]);
+        b.position.copy(p); scene.add(b); blocks.push(b);
+    }
+}
+
+function removeBlock() {
+    raycaster.setFromCamera(new THREE.Vector2(0,0.2), camera);
+    const inter = raycaster.intersectObjects(blocks);
+    if(inter.length > 0 && inter[0].distance < 5) {
+        scene.remove(inter[0].object);
+        blocks = blocks.filter(b => b !== inter[0].object);
+    }
+}
+
+function animate() {
+    requestAnimationFrame(animate);
+    vy -= 0.012; py += vy;
+    isGrounded = false;
+    
+    // 足元の判定を強化
+    blocks.forEach(b => {
+        const dx = Math.abs(camera.position.x - b.position.x);
+        const dz = Math.abs(camera.position.z - b.position.z);
+        const dy = py - b.position.y;
+        if(dx < 0.7 && dz < 0.7 && dy > 0.4 && dy < 1.1) {
+            py = b.position.y + 1; vy = 0; isGrounded = true;
+        }
+    });
+
+    // 速度を「1.5倍」の戦力増強に合わせて少しだけ抑えめに（歩きやすく調整）
+    const speed = 0.08; 
+    const nx = camera.position.x + (Math.sin(yaw)*-moveZ + Math.cos(yaw)*moveX)*speed;
+    const nz = camera.position.z + (Math.cos(yaw)*-moveZ - Math.sin(yaw)*moveX)*speed;
+
+    // 横の当たり判定
+    let canMove = true;
+    blocks.forEach(b => {
+        if(Math.abs(nx-b.position.x)<0.6 && Math.abs(nz-b.position.z)<0.6 && Math.abs(py-b.position.y)<0.8) canMove=false;
+    });
+
+    if(canMove) { camera.position.x = nx; camera.position.z = nz; }
+    camera.position.y = py + 0.7;
+    if(py < -10) py = 15; // 落下救済
+    renderer.render(scene, camera);
+}
+init();
+</script>
+</body>
+</html>
